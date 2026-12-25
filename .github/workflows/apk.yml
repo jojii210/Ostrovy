@@ -1,0 +1,150 @@
+# Збирає APK гри «Драконячі острови», яка працює без інтернету.
+# Запускається сам, щойно змінилися файли гри. Готовий файл лежить у Releases.
+name: APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['index.html', '*.json', '*.ogg', '*.mp3', '.github/workflows/apk.yml']
+permissions:
+  contents: write
+concurrency:
+  group: apk
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          R="$PWD"; W="$RUNNER_TEMP/apk"; rm -rf "$W"; mkdir -p "$W/java" "$W/res/values" "$W/res/mipmap-xxxhdpi" "$W/res/mipmap-anydpi-v26" "$W/assets/www" "$W/cls" "$W/dex"; cd "$W"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$(ls -d "$SDK"/build-tools/3[4-9].* | grep -v rc | sort -V | tail -1)"
+          JAR="$(ls "$SDK"/platforms/android-3[4-9]*/android.jar | sort -V | head -1)"
+          echo "build-tools: $BT, android.jar: $JAR"
+          cp "$R/index.html" assets/www/
+          for f in art.json maps.json duel.json song.ogg piano.ogg harbor.mp3; do if [ -f "$R/$f" ]; then cp "$R/$f" assets/www/; else echo "::warning::Немає файлу $f"; fi; done
+          VER="$(grep -a -o "const BUILD='[0-9]*" "$R/index.html" | grep -o '[0-9]*$' | head -1 || true)"; VER="${VER:-0}"; echo "Збірка гри: $VER"
+          cat > java/Srv.java <<'JAVA'
+          package com.jojii210.ostrovy;
+          import java.io.*;
+          import java.net.*;
+          import java.util.concurrent.*;
+          /* Маленький сервер усередині телефону: віддає гру з самого APK, назовні його не видно. */
+          public class Srv extends Thread {
+            public interface Files { InputStream open(String name) throws IOException; }
+            private final Files files; private final ServerSocket s; private final ExecutorService pool = Executors.newCachedThreadPool();
+            public Srv(Files f, int port) throws IOException {
+              files = f; s = new ServerSocket(); s.setReuseAddress(true); s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port)); setDaemon(true);
+            }
+            @Override public void run() { while (!s.isClosed()) try { final Socket c = s.accept(); pool.execute(new Runnable() { public void run() { one(c); } }); } catch (IOException e) { if (s.isClosed()) return; } }
+            public void close() { try { s.close(); } catch (IOException e) { } pool.shutdownNow(); }
+            static String type(String n) {
+              if (n.endsWith(".html")) return "text/html; charset=utf-8"; if (n.endsWith(".json")) return "application/json";
+              if (n.endsWith(".ogg")) return "audio/ogg"; if (n.endsWith(".mp3")) return "audio/mpeg"; return "application/octet-stream";
+            }
+            private byte[] all(String n) throws IOException {
+              InputStream in = files.open(n); try { ByteArrayOutputStream o = new ByteArrayOutputStream(1 << 20); byte[] b = new byte[65536]; int k; while ((k = in.read(b)) > 0) o.write(b, 0, k); return o.toByteArray(); } finally { in.close(); }
+            }
+            private void one(Socket c) {
+              try {
+                c.setSoTimeout(15000); BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "ISO-8859-1")); OutputStream o = new BufferedOutputStream(c.getOutputStream(), 65536);
+                String l = r.readLine(); if (l == null) return; String[] q = l.split(" "); String range = null, h;
+                while ((h = r.readLine()) != null && h.length() > 0) if (h.toLowerCase().startsWith("range:")) range = h.substring(6).trim();
+                if (q.length < 2) return;
+                boolean head = q[0].equals("HEAD"); String p = q[1].split("[?#]")[0]; p = p.equals("/") ? "index.html" : p.substring(1);
+                byte[] b = null; if ((head || q[0].equals("GET")) && p.matches("[A-Za-z0-9_-]+\\.(html|json|ogg|mp3)")) try { b = all(p); } catch (IOException e) { }
+                if (b == null) { o.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes("ISO-8859-1")); o.flush(); return; }
+                int a = 0, z = b.length - 1; boolean part = false;
+                if (range != null && range.matches("bytes=\\d+-\\d*")) { String[] v = range.substring(6).split("-"); long x = Long.parseLong(v[0]); if (x < b.length) { a = (int) x; if (v.length > 1) z = (int) Math.min(z, Long.parseLong(v[1])); part = z >= a; if (!part) { a = 0; z = b.length - 1; } } }
+                StringBuilder t = new StringBuilder(part ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+                t.append("Content-Type: ").append(type(p)).append("\r\nContent-Length: ").append(z - a + 1).append("\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n");
+                if (part) t.append("Content-Range: bytes ").append(a).append('-').append(z).append('/').append(b.length).append("\r\n");
+                o.write(t.append("\r\n").toString().getBytes("ISO-8859-1")); if (!head) o.write(b, a, z - a + 1); o.flush();
+              } catch (Exception e) { } finally { try { c.close(); } catch (IOException e) { } }
+            }
+          }
+          JAVA
+          cat > java/MainActivity.java <<'JAVA'
+          package com.jojii210.ostrovy;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+          import java.io.IOException;
+          import java.io.InputStream;
+          public class MainActivity extends Activity {
+            /* порт сталий: до нього прив'язаний сейв */
+            static final int PORT = 47113; static final String HOME = "http://127.0.0.1:" + PORT + "/";
+            static Srv srv; WebView web;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b); getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              if (srv == null) try { srv = new Srv(new Srv.Files() { public InputStream open(String n) throws IOException { return getApplicationContext().getAssets().open("www/" + n); } }, PORT); srv.start(); }
+              catch (IOException e) { srv = null; Toast.makeText(this, "Гра вже відкрита або порт зайнятий. Перезапусти телефон.", Toast.LENGTH_LONG).show(); finish(); return; }
+              web = new WebView(this); web.setBackgroundColor(Color.rgb(14, 13, 16)); web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+              WebSettings s = web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setMediaPlaybackRequiresUserGesture(false); s.setTextZoom(100); s.setAllowFileAccess(false);
+              web.setWebChromeClient(new WebChromeClient());
+              web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  if (r.getUrl().toString().startsWith(HOME)) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) { } return true;
+                }
+              });
+              setContentView(web); full(); web.loadUrl(HOME);
+            }
+            private void full() { getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE); }
+            @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) full(); }
+            @Override protected void onPause() { if (web != null) web.onPause(); super.onPause(); }
+            @Override protected void onResume() { super.onResume(); if (web != null) web.onResume(); }
+            @Override public void onBackPressed() { moveTaskToBack(true); }
+            @Override protected void onDestroy() { if (web != null) { web.destroy(); web = null; } super.onDestroy(); }
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jojii210.ostrovy">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="Драконячі острови" android:icon="@mipmap/icon" android:theme="@style/G" android:allowBackup="true" android:usesCleartextTraffic="true" android:hardwareAccelerated="true">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          cat > res/values/v.xml <<'XML'
+          <resources><color name="bg">#4a1512</color><color name="dark">#0e0d10</color><style name="G" parent="@android:style/Theme.Material.NoActionBar"><item name="android:windowBackground">@color/dark</item><item name="android:statusBarColor">@color/dark</item><item name="android:navigationBarColor">@color/dark</item></style></resources>
+          XML
+          cat > res/mipmap-anydpi-v26/icon.xml <<'XML'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/bg"/><foreground android:drawable="@mipmap/face"/></adaptive-icon>
+          XML
+          echo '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' | base64 -d > res/mipmap-xxxhdpi/face.webp
+          echo 'MIIEAgIBAzCCA6wGCSqGSIb3DQEHAaCCA50EggOZMIIDlTCCASwGCSqGSIb3DQEHAaCCAR0EggEZMIIBFTCCAREGCyqGSIb3DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBRaZbmUyRszcXMj0bGdbOqMlRHZ6AICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEF5O01yEHP/Z0h7RxkF4OdIEULN5MCPbzz6KBziHjaGHW5qul6dS8GAbAZoRARCrYOh6eQ/DxXH2L18tNZ3t62biK4/Dueisx2+QfjtHmCwNS9Rn83ee5WjTG8BoSpoCEgrTMUIwHQYJKoZIhvcNAQkUMRAeDgBvAHMAdAByAG8AdgB5MCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTgyMjgwOTMyODUwggJhBgkqhkiG9w0BBwagggJSMIICTgIBADCCAkcGCSqGSIb3DQEHATBmBgkqhkiG9w0BBQ0wWTA4BgkqhkiG9w0BBQwwKwQUXQrFixDRyBheCT6UC2WSBwgsoqICAicQAgEgMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBC/TL+Jm4rQEY00zkGzqvTWgIIB0MRJZKtHAxQfjKdkkcYyg37OfdK/ne9fu1PiUzbWNeOhDJZeRNH3j5Milby9DQ1CWRzNwSkfyapyDDNHS437hmE8DXB3qQ3sNvFxeBd06vGgZd+itH0Gxjx2UpEjtc2H+oK/Iyz8QWJrKPNbT2rplbwYg8LBNWVjM8O84MGDYzrGJFL0eB6fbgrhC+++qMnFzlHwP3eBU6yVHdXzH0x94iXGSKCmJuFcblJ1aZcYBHxuibcMsYOUWN5qpAqnwQfdfw93goiiJ46DUdCvZPQqMyxN+UUhhxLnlLhdczE2xs5aOqEvPIr4kiiMd8kndUqWu0NKeFyBEsyZ6uBNSposOIT/kWW41M9yIA/TliU48+mPDpSHzbikJ6mmpdMAXRxSQSIdCSnBnauC+nPCpWRd+LgfKNpk3VxX3YXoHjrGKAikYp9CDfNHN+6SabwBTjNdOBSoQQEvNKiinOyww7eB0ZI6vY2AluP5Ln4Ep6uWafui3dW+luuPM4CrK/G/AwV0Wn6eLX9ZWuqdaPxh5DeuJyGUeXcqUhlXjYjdV/U48Pr1k43iI0BOASbFcj6OI1V0PKSrgSrFYhKe2GnB1mVnvXOmWFAgDqPtYrZc4eNJe9fnME0wMTANBglghkgBZQMEAgEFAAQgbgmGwMJo+D0W5Ubv0zTZEYAyAC7SFyEL4zKILo/UYJEEFJje1blCr6D+aA11RacV+dnmD+oAAgInEA==' | base64 -d > key.p12
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o a.apk -I "$JAR" --manifest AndroidManifest.xml -A assets --min-sdk-version 26 --target-sdk-version 34 --version-code "$GITHUB_RUN_NUMBER" --version-name "$VER.$GITHUB_RUN_NUMBER" -0 ogg -0 mp3 res.zip
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$JAR" -d cls java/*.java
+          "$BT/d8" --release --min-api 26 --lib "$JAR" --output dex $(find cls -name '*.class')
+          (cd dex && zip -q -j ../a.apk classes.dex)
+          "$BT/zipalign" -f -p 4 a.apk b.apk
+          "$BT/apksigner" sign --ks key.p12 --ks-type PKCS12 --ks-pass pass:ostrovy --ks-key-alias ostrovy --out "$R/DrakoniachiOstrovy.apk" b.apk
+          "$BT/apksigner" verify "$R/DrakoniachiOstrovy.apk"
+          ls -la "$R/DrakoniachiOstrovy.apk"; echo "VER=$VER" >> "$GITHUB_ENV"
+      - name: Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view apk >/dev/null 2>&1 || gh release create apk --target "$GITHUB_SHA" --title "Драконячі острови: APK" --notes "Гра без інтернету"
+          gh release upload apk DrakoniachiOstrovy.apk --clobber
+          gh release edit apk --notes "Збірка гри $VER. Працює без інтернету. Android 8 і новіші."
